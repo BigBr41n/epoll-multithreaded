@@ -1,8 +1,10 @@
 #define _GNU_SOURCE
+#include "logger.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,6 +13,7 @@
 #include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <syslog.h>
 #include <unistd.h>
 
 #define PORT 8080
@@ -46,10 +49,12 @@ static void bump_rlimit(void) {
     if (rl.rlim_max < rl.rlim_cur)
       rl.rlim_max = rl.rlim_cur;
     if (setrlimit(RLIMIT_NOFILE, &rl) != 0) {
-      perror("setrlimit");
+      LOG("ERROR", "Failed to set RLIMIT_NOFILE: %s", strerror(errno));
     } else {
-      printf("RLIMIT_NOFILE set to %ld\n", rl.rlim_cur);
+      LOG("INFO", "RLIMIT_NOFILE set to %ld", rl.rlim_cur);
     }
+  } else {
+    LOG("ERROR", "Failed to get RLIMIT_NOFILE: %s", strerror(errno));
   }
 }
 
@@ -178,20 +183,23 @@ static void *worker_fn(void *arg) {
   int id = wa->id;
   free(wa);
 
+  LOGI("Worker %d starting", id);
+
   // Create listening socket for this worker (SO_REUSEPORT allows multiple
   // binds)
   int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
   if (listen_fd < 0) {
-    perror("socket");
+    LOGE("Worker %d: socket() failed: %s", id, strerror(errno));
+    return NULL;
     return NULL;
   }
 
   int opt = 1;
   if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0)
-    perror("setsockopt REUSEADDR");
+    LOGW("Worker %d: setsockopt(REUSEADDR) failed: %s", id, strerror(errno));
 #ifdef SO_REUSEPORT
   if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt)) < 0)
-    perror("setsockopt REUSEPORT");
+    LOGW("Worker %d: setsockopt(REUSEPORT) failed: %s", id, strerror(errno));
 #endif
 
   struct sockaddr_in addr = {0};
@@ -200,21 +208,21 @@ static void *worker_fn(void *arg) {
   addr.sin_port = htons(PORT);
 
   if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    perror("bind");
+    LOGE("Worker %d: bind() failed: %s", id, strerror(errno));
     close(listen_fd);
     return NULL;
   }
   if (listen(listen_fd, BACKLOG) < 0) {
-    perror("listen");
+    LOGE("Worker %d: listen() failed: %s", id, strerror(errno));
     close(listen_fd);
     return NULL;
   }
   if (set_nonblock(listen_fd) < 0)
-    perror("set_nonblock listen");
+    LOGW("Worker %d: set_nonblock(listen_fd) failed: %s", id, strerror(errno));
 
   int epfd = epoll_create1(EPOLL_CLOEXEC);
   if (epfd < 0) {
-    perror("epoll_create1");
+    LOGE("Worker %d: epoll_create1() failed: %s", id, strerror(errno));
     close(listen_fd);
     return NULL;
   }
@@ -223,21 +231,21 @@ static void *worker_fn(void *arg) {
   ev.events = EPOLLIN | EPOLLET; // edge-triggered accept
   ev.data.ptr = NULL;            // NULL to mean the listening socket
   if (epoll_ctl(epfd, EPOLL_CTL_ADD, listen_fd, &ev) < 0) {
-    perror("epoll_ctl add listen");
+    LOGE("Worker %d: epoll_ctl(add listen_fd) failed: %s", id, strerror(errno));
     close(listen_fd);
     close(epfd);
     return NULL;
   }
 
   struct epoll_event events[MAX_EVENTS];
-  printf("worker[%d] listening on port %d\n", id, PORT);
+  LOGI("Worker %d listening on port %d", id, PORT);
 
   for (;;) {
     int n = epoll_wait(epfd, events, MAX_EVENTS, -1);
     if (n < 0) {
       if (errno == EINTR)
         continue;
-      perror("epoll_wait");
+      LOGE("Worker %d: epoll_wait() failed: %s", id, strerror(errno));
       break;
     }
     for (int i = 0; i < n; ++i) {
@@ -252,12 +260,15 @@ static void *worker_fn(void *arg) {
               break;
             if (errno == EINTR)
               continue;
-            perror("accept4");
+            LOGE("Worker %d: accept4() failed: %s", id, strerror(errno));
             break;
           }
+
+          LOGD("Worker %d: Accepted new connection fd=%d", id, c);
           // setup conn
           struct conn *conn = conn_create(c);
           if (!conn) {
+            LOGE("Worker %d: conn_create() failed for fd=%d", id, c);
             close(c);
             continue;
           }
@@ -267,7 +278,8 @@ static void *worker_fn(void *arg) {
           cev.events = EPOLLIN | EPOLLET; // watch read (ET)
           cev.data.ptr = conn;
           if (epoll_ctl(epfd, EPOLL_CTL_ADD, c, &cev) < 0) {
-            perror("epoll_ctl add client");
+            LOGE("Worker %d: epoll_ctl(add client fd=%d) failed: %s", id, c,
+                 strerror(errno));
             conn_free(conn);
             continue;
           }
@@ -281,6 +293,7 @@ static void *worker_fn(void *arg) {
       // check HUP/ERR
       if (flags & (EPOLLERR | EPOLLHUP)) {
         // Clean up
+        LOGW("Worker %d: EPOLLERR/HUP on fd=%d, cleaning up", id, c->fd);
         epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
         conn_free(c);
         continue;
@@ -290,6 +303,7 @@ static void *worker_fn(void *arg) {
       if (flags & EPOLLOUT) {
         int r = drain_write(c);
         if (r == -1) {
+          LOGE("Worker %d: drain_write() failed on fd=%d", id, c->fd);
           epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
           conn_free(c);
           continue;
@@ -305,11 +319,13 @@ static void *worker_fn(void *arg) {
       if (flags & EPOLLIN) {
         ssize_t rr = drain_read_and_echo(c);
         if (rr == 0) {
+          LOGI("Worker %d: Client fd=%d closed connection", id, c->fd);
           epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
           conn_free(c);
           continue;
         }
         if (rr < 0) {
+          LOGE("Worker %d: drain_read_and_echo() error on fd=%d", id, c->fd);
           epoll_ctl(epfd, EPOLL_CTL_DEL, c->fd, NULL);
           conn_free(c);
           continue;
@@ -323,7 +339,7 @@ static void *worker_fn(void *arg) {
       }
     }
   }
-
+  LOGI("Worker %d shutting down", id);
   close(epfd);
   close(listen_fd);
   return NULL;
@@ -333,19 +349,34 @@ static void *worker_fn(void *arg) {
 //================================
 
 int main(void) {
+  LOG_INIT();
+
+  LOGI("Initializing server...");
   bump_rlimit();
+  LOGI("RLIMIT_NOFILE bumped successfully");
 
   pthread_t thr[WORKERS];
   for (int i = 0; i < WORKERS; ++i) {
     struct worker_arg *wa = malloc(sizeof(*wa));
-    wa->id = i;
-    if (pthread_create(&thr[i], NULL, worker_fn, wa) != 0) {
-      perror("pthread_create");
+    if (!wa) {
+      LOGE("Failed to allocate memory for worker args");
       return 1;
     }
+    wa->id = i;
+
+    if (pthread_create(&thr[i], NULL, worker_fn, wa) != 0) {
+      LOGE("Failed to create thread for worker %d", i);
+      return 1;
+    }
+    LOGD("Worker %d thread created", i);
   }
+
+  LOGI("Server starting with %d workers", WORKERS);
 
   for (int i = 0; i < WORKERS; ++i)
     pthread_join(thr[i], NULL);
+
+  LOGI("Shutting down server");
+  LOG_CLOSE();
   return 0;
 }
